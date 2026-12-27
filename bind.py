@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind-by-receipt for predicted-predictions-week-01.
+"""Bind-by-receipt for Steady Odds Carry (predicted-predictions-week-01).
 
 Places one resting BTC-USD limit buy (qty 0.0001 at $1, gtc) whose
 client_order_id is the deterministic make.fun bind nonce, then writes
@@ -53,7 +53,7 @@ def main():
                  "Content-Type": "application/json",
                  "Accept": "application/json",
                  "Accept-Encoding": "gzip",
-                 "User-Agent": "patient-odds-carry/1.0"})
+                 "User-Agent": "steady-odds-carry/1.0"})
     with urllib.request.urlopen(req, timeout=45) as resp:
         raw = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":

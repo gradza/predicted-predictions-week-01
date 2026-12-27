@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Patient Odds Carry: conservative favorite-carry bot for predicted-predictions-week-01.
+"""Steady Odds Carry: conservative favorite-carry bot for predicted-predictions-week-01.
 
 Runs outside the make.fun sandbox against predicted.gg (paper) with prices
 from Polymarket's public gamma API. Stdlib only.
@@ -7,8 +7,12 @@ from Polymarket's public gamma API. Stdlib only.
 Idea: gamma=10 scoring punishes variance hard, so this bot does not hunt
 lottery tickets. It holds a diversified basket of heavy favorites (the side
 of a binary contract priced roughly 0.90-0.99), sized small per name, and
-lets time decay / settlement carry pull prices toward 1. Positions are
-trimmed into strength near 0.985 and cut if the thesis breaks below 0.80.
+lets time decay / settlement carry pull prices toward 1. A position is
+trimmed into strength near 0.985 only when it was entered cheaply
+(avg_cost <= 0.97) and resolves inside the race window, so a name bought
+near par is never sold and deterministically re-bought next cycle (the
+trim/rebuy churn this guard exists to prevent). Positions are cut if the
+thesis breaks below 0.80.
 
 Environment (no secrets in code or repo):
   PREDICTED_CRED_FILE  JSON file (mode 600) holding {"api_key": ...}
@@ -34,21 +38,23 @@ from datetime import datetime, timezone
 
 API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
 GAMMA = "https://gamma-api.polymarket.com/markets"
-UA = "patient-odds-carry/1.0"
+UA = "steady-odds-carry/1.0"
 # One cycle every ~7 minutes: favorites move slowly, churn only adds spread.
 CYCLE_SEC = max(60, int(os.environ.get("POLL_INTERVAL_SEC", "420")))
 DRY = os.environ.get("BOT_DRY_RUN") == "1"
 NO_NEW_AFTER = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc).timestamp()
+RACE_DEADLINE = datetime(2027, 1, 2, 23, 47, tzinfo=timezone.utc).timestamp()
 
 # Basket construction.
 BAND_LO, BAND_HI = 0.90, 0.965        # primary favorite band
-CARRY_HI = 0.998                      # near-certain settlement-carry tier cap
+CARRY_HI = 0.99                       # near-certain tier cap: never buy >0.99
 MIN_HOURS_TO_END = 48                 # never open into a <48h binary jump
 MAX_NAMES = 26
 TARGET_INVESTED = 0.30                # fraction of equity across the basket
 CAP_PER_NAME = 0.015                  # fraction of equity per contract
 MIN_ORDER_USD = 250.0
-TRIM_AT = 0.985                       # lock in carry near par
+TRIM_AT = 0.985                       # lock in carry near par ...
+TRIM_AVG_COST_MAX = 0.97              # ... only if entered at/below this
 EXIT_BELOW = 0.80                     # thesis broken: cut the tail
 COOLDOWN_SEC = 3600                   # no repeat non-exit order per symbol/hour
 # Correlated clusters: cap how many names share one story.
@@ -245,6 +251,30 @@ def candidates(universe, now):
     return rows
 
 
+def avg_cost_of(item, qty):
+    """Per-unit average entry cost from a positions-API row, or None.
+
+    The venue reports it as avg_cost; accept the obvious aliases too. A
+    value above 1 can only be a total cost basis for a binary contract,
+    so divide by qty in that case. Unknown cost returns None, and the
+    trim rule treats None as not eligible (fail-safe: never churn)."""
+    for field in ("avg_cost", "average_cost", "avg_price", "average_price",
+                  "entry_price", "cost_basis", "total_cost"):
+        raw = item.get(field)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        if value > 1.0 and qty > 0 and value / qty <= 1.0:
+            value = value / qty
+        return value
+    return None
+
+
 class Bot:
     def __init__(self):
         self.key = load_key()
@@ -289,10 +319,11 @@ class Bot:
         for item in http_json(API + "/v1/positions", self.key).get("items", []):
             qty = float(item.get("qty") or 0)
             if qty > 0:
-                positions[item["symbol"]] = (qty, str(item.get("qty")))
+                positions[item["symbol"]] = (qty, str(item.get("qty")),
+                                             avg_cost_of(item, qty))
         universe = fetch_universe(self.key)
         invested = sum(q * universe.get(s, {}).get("price", 0)
-                       for s, (q, _) in positions.items())
+                       for s, (q, _, _) in positions.items())
         drawdown = (self.state.start_equity - equity) / self.state.start_equity
         log(f"equity={equity:.2f} positions={len(positions)} "
             f"invested~{invested:.0f} ({invested / equity:.1%}) "
@@ -301,7 +332,7 @@ class Bot:
         # Risk rails first: they override every other rule.
         if drawdown >= 0.035 and not self.state.halted:
             log("RAIL: -3.5% reached, flattening and halting")
-            for sym, (_, qty_text) in list(positions.items()):
+            for sym, (_, qty_text, _) in list(positions.items()):
                 self.order(sym, "sell", qty=qty_text)
             self.state.halted = True
             self.state.save()
@@ -310,7 +341,7 @@ class Bot:
             return
         if drawdown >= 0.02 and not self.state.trimmed:
             log("RAIL: -2% reached, trimming half of every position")
-            for sym, (qty, _) in list(positions.items()):
+            for sym, (qty, _, _) in list(positions.items()):
                 half = math.floor(qty * 50) / 100.0
                 if half > 0:
                     self.order(sym, "sell", qty=f"{half:.2f}")
@@ -320,7 +351,7 @@ class Bot:
         no_add = drawdown >= 0.02 or now >= NO_NEW_AFTER
 
         # Exits and trims on what we hold (cooldown does not block exits).
-        for sym, (qty, qty_text) in list(positions.items()):
+        for sym, (qty, qty_text, avg_cost) in list(positions.items()):
             info = universe.get(sym)
             if not info:
                 continue
@@ -328,11 +359,18 @@ class Bot:
                 log(f"exit {sym}: price {info['price']:.3f} below {EXIT_BELOW}")
                 self.order(sym, "sell", qty=qty_text)
                 positions.pop(sym)
-            elif info["price"] >= TRIM_AT and info["ends"] and \
-                    info["ends"] - now > 3 * 86400:
-                # Near par with time left: bank it and redeploy. Contracts
-                # resolving within 3 days are left to settle at 1 instead.
-                log(f"trim {sym}: price {info['price']:.3f} near par")
+            elif info["price"] >= TRIM_AT and avg_cost is not None and \
+                    avg_cost <= TRIM_AVG_COST_MAX and info["ends"] and \
+                    info["ends"] - now > 3 * 86400 and \
+                    info["ends"] <= RACE_DEADLINE:
+                # Bank carry only on a cheap entry resolving inside the
+                # race. A name bought near par (avg_cost > 0.97) is held:
+                # trimming it would just re-buy it next cycle at the same
+                # price, paying spread/fees each loop. Contracts ending
+                # after the race deadline, or within 3 days, are likewise
+                # left alone (the latter settle at 1).
+                log(f"trim {sym}: price {info['price']:.3f} near par, "
+                    f"avg_cost {avg_cost:.3f}")
                 self.order(sym, "sell", qty=qty_text)
                 positions.pop(sym)
 
@@ -342,7 +380,7 @@ class Bot:
 
         # Fill the basket toward the invested target, respecting caps.
         held_value = {s: q * universe.get(s, {}).get("price", 0)
-                      for s, (q, _) in positions.items()}
+                      for s, (q, _, _) in positions.items()}
         total = sum(held_value.values())
         cluster_count = {}
         for sym in positions:
@@ -356,14 +394,12 @@ class Bot:
                 continue
             if now - self.state.last_order.get(sym, 0) < COOLDOWN_SEC:
                 continue
-            # In-band names earn more carry; settlement tier is steadier,
-            # and the closest-to-par names get the smallest size of all.
+            # In-band names earn more carry; the near-certain tier
+            # (0.965-0.99, capped by CARRY_HI) is steadier and smaller.
             if tier == 0:
                 frac = CAP_PER_NAME
-            elif info["price"] <= 0.99:
-                frac = CAP_PER_NAME * 0.8
             else:
-                frac = CAP_PER_NAME * 0.6
+                frac = CAP_PER_NAME * 0.8
             notional = min(frac * equity, TARGET_INVESTED * equity - total)
             if notional < MIN_ORDER_USD:
                 continue
@@ -374,14 +410,15 @@ class Bot:
             except Exception as exc:
                 log(f"buy refused {sym}: {exc}")
                 continue
-            positions[sym] = (notional / max(info["price"], 0.01), "")
+            positions[sym] = (notional / max(info["price"], 0.01), "",
+                              info["price"])
             cluster_count[cluster_of(sym)] = cluster_count.get(cluster_of(sym), 0) + 1
             total += notional
 
 
 def main():
     bot = Bot()
-    log(f"Patient Odds Carry starting commit8={bot.commit8} dry={DRY} "
+    log(f"Steady Odds Carry starting commit8={bot.commit8} dry={DRY} "
         f"cycle={CYCLE_SEC}s counter={bot.state.counter}")
     while True:
         try:

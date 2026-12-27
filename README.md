@@ -1,4 +1,4 @@
-# Patient Odds Carry — predicted-predictions-week-01
+# Steady Odds Carry — predicted-predictions-week-01
 
 A conservative live prediction-market bot for the predicted.gg seven-day
 race, scored by annualized MPPM with gamma = 10. That variance penalty
@@ -10,18 +10,23 @@ does the opposite of gambling: it carries heavy favorites.
 - Universe: open binary contracts on predicted.gg, priced from Polymarket's
   public gamma API (predicted.gg itself serves no quotes).
 - It buys the favorite side of a contract: primarily prices in the
-  0.90–0.965 band, plus a near-certain settlement tier (0.965–0.998,
-  sized smaller the closer to par)
+  0.90–0.965 band, plus a near-certain settlement tier (0.965–0.99,
+  sized smaller; never above 0.99)
   resolving within two weeks. Carry comes from time decay toward par and,
-  for contracts resolving inside the race, settlement at $1.
+  for contracts resolving inside the race, settlement at $1. If the
+  universe shrinks, the basket simply stays below its invested target
+  rather than loosening the price bands to force size.
 - Never opens a contract resolving within 48 hours (binary-jump risk) or
   one under a proposed/disputed resolution.
 - Basket of up to 26 names, about 30% of equity invested in total, at most
   ~1.5% of equity per name, with caps on correlated story clusters
   (e.g. several Cuba or Iran contracts count as one bet).
-- Trim into strength at 0.985 when resolution is still days away; let
-  near-term contracts settle. Cut any position that falls below 0.80 —
-  the thesis is broken and the tail is not worth carrying.
+- Trim into strength at 0.985 only when the position was entered cheaply
+  (average cost at most 0.97), resolution is still more than three days
+  away, and the contract ends by the race deadline; let near-term
+  contracts settle, and hold names bought near par instead of selling
+  and re-buying them in a churn loop. Cut any position that falls below
+  0.80 — the thesis is broken and the tail is not worth carrying.
 - Anti-churn: at most one non-exit order per symbol per hour; cycles run
   every ~7 minutes because favorites move slowly.
 
